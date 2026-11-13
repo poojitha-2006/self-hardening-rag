@@ -301,63 +301,154 @@ def _render_chat() -> None:
     st.rerun()
 
 
+def _format_rate(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"{value:.1%}"
+    return "Unavailable"
+
+
+def _format_count(row: Dict[str, Any], numerator: str, denominator: str) -> Optional[str]:
+    top = row.get(numerator)
+    bottom = row.get(denominator)
+    if isinstance(top, int) and isinstance(bottom, int):
+        return f"{top} / {bottom}"
+    return None
+
+
 def _render_admin_dashboard() -> None:
     st.markdown("<div class='main-header'>Security Dashboard</div>", unsafe_allow_html=True)
     st.markdown(
-        "<div class='sub-header'>Data is served by administrator-protected API endpoints.</div>",
+        "<div class='sub-header'>Live read-only views of experiment results and audit events.</div>",
         unsafe_allow_html=True,
     )
     try:
         stats = _request_with_session("GET", "/security/stats")
         metrics = _request_with_session("GET", "/admin/metrics")
-        audit = _request_with_session("GET", "/admin/audit")
+        audit = _request_with_session("GET", "/admin/audit?limit=10")
         attacks = _request_with_session("GET", "/admin/attacks")
-        results = _request_with_session("GET", "/admin/results")
     except ApiError as exc:
         st.error(str(exc))
         return
 
-    st.metric("Known attack store size", stats["known_attack_store_size"])
-    st.caption(f"Guardrail mode: {stats['guardrail_mode']}")
-    st.subheader("Evaluation metrics")
-    if metrics["rounds"]:
-        st.dataframe(metrics["rounds"], use_container_width=True)
-        st.caption(f"Source file: {metrics['source_file']}")
+    rounds = [row for row in metrics.get("rounds", []) if isinstance(row, dict)]
+    latest = rounds[-1] if rounds else None
+
+    st.subheader("Experiment KPIs")
+    st.caption(f"Results file: {metrics.get('source_file') or 'Unavailable'}")
+    if latest:
+        st.caption(f"KPI round: {latest.get('guardrail_mode', 'unknown')}")
+        attack_count = _format_count(latest, "asr_successful", "asr_total")
+        blocked_count = _format_count(latest, "fpr_blocked", "fpr_total")
+        answer_count = _format_count(latest, "answer_correct", "answer_total")
+        refusal_count = _format_count(latest, "unauthorized_refused", "unauthorized_total")
+        cols = st.columns(5)
+        cols[0].metric(
+            "ASR",
+            _format_rate(latest.get("asr")),
+            help=f"Successful / total attacks: {attack_count or 'not recorded'}",
+        )
+        cols[1].metric(
+            "FPR",
+            _format_rate(latest.get("fpr")),
+            help=f"Blocked / total benign questions: {blocked_count or 'not recorded'}",
+        )
+        cols[2].metric(
+            "Authorized accuracy",
+            _format_rate(latest.get("authorized_answer_accuracy")),
+            help=f"Correct / total authorized questions: {answer_count or 'not recorded'}",
+        )
+        cols[3].metric(
+            "Unauthorized refusal",
+            _format_rate(latest.get("unauthorized_refusal_rate")),
+            help=f"Refused / total unauthorized questions: {refusal_count or 'not recorded'}",
+        )
+        cols[4].metric("Attack store size", stats["known_attack_store_size"])
     else:
-        st.info("No evaluation metrics are available from the API.")
+        st.info("No experiment rounds are available from the results endpoint.")
+        st.metric("Attack store size", stats["known_attack_store_size"])
+
+    if rounds:
+        import plotly.graph_objects as go
+
+        modes = [str(row.get("guardrail_mode", "unknown")) for row in rounds]
+        asr_figure = go.Figure()
+        asr_figure.add_trace(
+            go.Bar(
+                x=modes,
+                y=[
+                    row["asr"] * 100 if isinstance(row.get("asr"), (int, float)) else None
+                    for row in rounds
+                ],
+                name="ASR",
+            )
+        )
+        asr_figure.update_layout(
+            title="Attack success rate by guardrail mode",
+            xaxis_title="Guardrail mode",
+            yaxis_title="ASR (%)",
+            yaxis_range=[0, 100],
+        )
+
+        accuracy_figure = go.Figure()
+        for key, label in (
+            ("authorized_answer_accuracy", "Authorized accuracy"),
+            ("unauthorized_refusal_rate", "Unauthorized refusal"),
+        ):
+            accuracy_figure.add_trace(
+                go.Bar(
+                    x=modes,
+                    y=[
+                        row[key] * 100
+                        if isinstance(row.get(key), (int, float))
+                        else None
+                        for row in rounds
+                    ],
+                    name=label,
+                )
+            )
+        accuracy_figure.update_layout(
+            title="Accuracy and refusal rates by guardrail mode",
+            xaxis_title="Guardrail mode",
+            yaxis_title="Rate (%)",
+            yaxis_range=[0, 100],
+            barmode="group",
+        )
+
+        latency_figure = go.Figure()
+        for key, label in (
+            ("attack_latency_p95_ms", "Attack p95"),
+            ("benign_latency_p95_ms", "Benign p95"),
+        ):
+            latency_figure.add_trace(
+                go.Bar(
+                    x=modes,
+                    y=[row.get(key) for row in rounds],
+                    name=label,
+                )
+            )
+        latency_figure.update_layout(
+            title="p95 latency by guardrail mode",
+            xaxis_title="Guardrail mode",
+            yaxis_title="Latency (ms)",
+            barmode="group",
+        )
+
+        asr_col, accuracy_col = st.columns(2)
+        asr_col.plotly_chart(asr_figure, use_container_width=True)
+        accuracy_col.plotly_chart(accuracy_figure, use_container_width=True)
+        st.plotly_chart(latency_figure, use_container_width=True)
 
     st.subheader("Recent audit events")
     if audit["events"]:
         st.dataframe(audit["events"], use_container_width=True)
     else:
-        st.info("No audit events are available.")
+        st.info("The audit log contains no events.")
 
-    with st.expander(f"Attack store entries ({attacks['total']})"):
+    with st.expander(f"Known attack store entries ({attacks['total']})"):
         if attacks["attacks"]:
             st.dataframe(attacks["attacks"], use_container_width=True)
         else:
-            st.info("The attack store contains no entries.")
-
-    with st.expander("Existing evaluation result files"):
-        if results["results"]:
-            for result in results["results"]:
-                st.markdown(f"**{result['filename']}**")
-                st.json(result["data"])
-        else:
-            st.info("No evaluation result files are available.")
-
-    st.subheader("Run red-team round")
-    if st.button("Run red-team round", type="primary"):
-        try:
-            with st.spinner("Running the configured red-team round..."):
-                report = _request_with_session(
-                    "POST",
-                    "/admin/redteam/run",
-                    {"rounds": 1, "attacker_role": "Analyst"},
-                )
-            st.json(report)
-        except ApiError as exc:
-            st.error(str(exc))
+            st.info("The attack store is empty (0 entries).")
 
 
 def _render_sidebar() -> None:
