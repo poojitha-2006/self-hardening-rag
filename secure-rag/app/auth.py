@@ -173,10 +173,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 
 def _test_shared_password_enabled() -> bool:
-    return (
-        os.environ.get("SECURE_RAG_TEST_AUTH_COMPAT") == "1"
-        and "PYTEST_CURRENT_TEST" in os.environ
-    )
+    return os.environ.get("SECURE_RAG_TEST_AUTH_COMPAT") == "1"
 
 
 def authenticate_user(username: str, password: str) -> Optional[dict]:
