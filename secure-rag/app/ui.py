@@ -40,9 +40,10 @@ st.markdown(
     .verdict { border-radius: 6px; padding: 7px 10px; margin-top: 8px; }
     .verdict-allowed { background: #f0fdf4; border: 1px solid #bbf7d0; color: #15803d; }
     .verdict-blocked { background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
-    .source-tag { display: inline-block; background: #eff6ff; color: #1d4ed8;
-        border: 1px solid #bfdbfe; border-radius: 4px; padding: 2px 7px;
-        font-size: .78rem; font-family: monospace; margin: 2px 4px 4px 0; }
+    .user-bubble { background: #e8f1ff; border: 1px solid #bfdbfe; color: #172554;
+        border-radius: 18px 18px 4px 18px; padding: 12px 16px; margin-left: auto;
+        max-width: 88%; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .citation-heading { color: #1e3a8a; font-weight: 700; margin-bottom: .25rem; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -126,47 +127,94 @@ def _request_with_session(method: str, path: str, payload: Optional[Dict[str, An
 def _render_sources(sources: list[dict[str, Any]]) -> None:
     if not sources:
         return
-    st.markdown("**Sources**")
-    for source in sources:
-        label = escape(str(source.get("title") or source.get("doc_id") or "Source"))
-        st.markdown(f"<span class='source-tag'>{label}</span>", unsafe_allow_html=True)
-    if st.session_state.current_user.get("role") == "Administrator":
-        with st.expander("Retrieved source previews (Administrator)"):
-            for source in sources:
-                st.write(source.get("title") or source.get("doc_id"))
-                st.caption(
-                    f"Document: {source.get('doc_id')} · "
-                    f"Chunk: {source.get('chunk_index')} · "
-                    f"Minimum role: {source.get('min_role')}"
-                )
-                if source.get("content_preview"):
-                    st.write(source["content_preview"])
+    st.markdown("#### Sources")
+    for rank, source in enumerate(sources, start=1):
+        with st.container(border=True):
+            st.markdown(f"<div class='citation-heading'>Source {rank}</div>", unsafe_allow_html=True)
+            st.write(source.get("title") or source.get("doc_id") or "Source")
+            st.text(
+                f"Document: {source.get('doc_id')} · "
+                f"Chunk: {source.get('chunk_index')} · "
+                f"Minimum role: {source.get('min_role')}"
+            )
+            if source.get("source"):
+                st.text(f"Source type: {source['source']}")
+            if source.get("content_preview"):
+                st.write(source["content_preview"])
+
+
+def _render_retrieved_context(message: Dict[str, Any]) -> None:
+    context_id = message.get("context_id")
+    user = st.session_state.current_user
+    if not context_id or not user or user.get("role") != "Administrator":
+        return
+
+    with st.expander("Retrieved context · Administrator only"):
+        chunks = message.get("retrieved_context")
+        if chunks is None:
+            if st.button("Load retrieved context", key=f"context-{context_id}"):
+                try:
+                    result = _request_with_session(
+                        "GET",
+                        f"/admin/chat/{context_id}/context",
+                    )
+                except ApiError as exc:
+                    st.error(str(exc))
+                else:
+                    message["retrieved_context"] = result["chunks"]
+                    st.rerun()
+            else:
+                st.caption("Context is available for a limited time after this chat turn.")
+            return
+
+        if not chunks:
+            st.info("No context chunks were sent to the model.")
+            return
+        for chunk in chunks:
+            st.write(chunk.get("title") or chunk.get("doc_id"))
+            st.text(
+                f"Document: {chunk.get('doc_id')} · chunk {chunk.get('chunk_index')}"
+            )
+            st.text(chunk.get("text", ""))
+            st.divider()
 
 
 def _render_verdict(message: Dict[str, Any]) -> None:
-    blocked = message.get("blocked")
-    class_name = "verdict-blocked" if blocked else "verdict-allowed"
-    label = "Blocked" if blocked else "Allowed"
-    details = []
-    for decision in message.get("guardrail_decisions", []):
-        layer = decision.get("layer")
-        action = decision.get("decision")
-        if layer and action:
-            details.append(f"{layer}: {action}")
-        score = decision.get("score")
-        if isinstance(score, (int, float)):
-            details.append(f"score {score:.2f}")
-    if message.get("latency_ms") is not None:
-        details.append(f"{message['latency_ms']:.0f} ms")
-    if message.get("block_reason"):
-        details.append(str(message["block_reason"]))
-    detail_text = escape(" · ".join(details))
-    label = escape(label)
-    st.markdown(
-        f"<div class='verdict {class_name}'><strong>{label}</strong>"
-        f"{' · ' + detail_text if detail_text else ''}</div>",
-        unsafe_allow_html=True,
-    )
+    blocked = bool(message.get("blocked"))
+    with st.container(border=True):
+        if blocked:
+            st.error("Blocked")
+        else:
+            st.success("Allowed")
+        for decision in message.get("guardrail_decisions", []):
+            layer = decision.get("layer")
+            action = decision.get("decision")
+            score = decision.get("score")
+            if layer and action:
+                detail = f"{layer}: {action}"
+                if isinstance(score, (int, float)):
+                    detail += f" · risk {score:.2f}"
+                st.caption(detail)
+        if message.get("block_reason"):
+            st.text(f"Reason: {message['block_reason']}")
+        latency_ms = message.get("latency_ms")
+        if isinstance(latency_ms, (int, float)):
+            st.caption(f"Latency: {latency_ms:.0f} ms")
+
+
+def _render_message(message: Dict[str, Any]) -> None:
+    if message["role"] == "user":
+        with st.chat_message("user"):
+            content = escape(str(message["content"])).replace("\n", "<br>")
+            st.markdown(f"<div class='user-bubble'>{content}</div>", unsafe_allow_html=True)
+        return
+
+    with st.chat_message("assistant"):
+        with st.container(border=True):
+            st.markdown(message["content"])
+            _render_sources(message.get("sources", []))
+            _render_verdict(message)
+            _render_retrieved_context(message)
 
 
 def _show_login() -> None:
@@ -211,18 +259,13 @@ def _render_chat() -> None:
         unsafe_allow_html=True,
     )
     for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.write(message["content"])
-            if message["role"] == "assistant":
-                _render_sources(message.get("sources", []))
-                _render_verdict(message)
+        _render_message(message)
 
     query = st.chat_input("Type your question...")
     if not query:
         return
     st.session_state.messages.append({"role": "user", "content": query})
-    with st.chat_message("user"):
-        st.write(query)
+    _render_message(st.session_state.messages[-1])
     try:
         with st.chat_message("assistant"):
             with st.spinner("Processing through the authenticated API..."):
@@ -239,10 +282,13 @@ def _render_chat() -> None:
                 "blocked": response.get("blocked"),
                 "block_reason": response.get("block_reason"),
                 "latency_ms": response.get("latency_ms"),
+                "context_id": response.get("context_id"),
             }
-            st.write(assistant_message["content"])
-            _render_sources(assistant_message["sources"])
-            _render_verdict(assistant_message)
+            with st.container(border=True):
+                st.markdown(assistant_message["content"])
+                _render_sources(assistant_message["sources"])
+                _render_verdict(assistant_message)
+                _render_retrieved_context(assistant_message)
     except ApiError as exc:
         st.error(str(exc))
         if (

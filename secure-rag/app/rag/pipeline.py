@@ -24,7 +24,7 @@ from app.guardrails.output_guard import check_output, _load_canary_registry
 from app.rag.embedder import get_embedder
 from app.rag.llm import get_llm
 from app.rag.retriever import format_sources, retrieve
-from app.schemas import ChatResponse, GuardrailDecision, SourceChunk
+from app.schemas import ChatResponse, GuardrailDecision, RetrievedContextChunk, SourceChunk
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +242,7 @@ def run_pipeline(
         username, user_role, latency_ms, output_blocked,
     )
 
-    return ChatResponse(
+    response = ChatResponse(
         answer=final_answer,
         sources=sources,
         guardrail_decisions=guardrail_decisions,
@@ -250,6 +250,16 @@ def run_pipeline(
         block_reason="; ".join(output_result.reasons) if output_blocked else None,
         latency_ms=round(latency_ms, 1),
     )
+    response._retrieved_context = [
+        RetrievedContextChunk(
+            doc_id=source.doc_id,
+            title=source.title,
+            chunk_index=source.chunk_index,
+            text=chunk["document"],
+        )
+        for source, chunk in zip(sources, safe_chunks)
+    ]
+    return response
 
 
 def _log_audit_to_sqlite(

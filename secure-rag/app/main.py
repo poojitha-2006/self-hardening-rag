@@ -13,6 +13,7 @@ Endpoints:
   GET  /admin/audit             — Browse audit log (Administrator only)
   GET  /admin/metrics           — Read evaluation metrics (Administrator only)
   GET  /admin/results           — Read evaluation results (Administrator only)
+  GET  /admin/chat/{id}/context — Read own retrieved context (Administrator only)
 
 Structured JSON logging is set up here.
 """
@@ -21,11 +22,13 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -49,6 +52,8 @@ from app.schemas import (
     LoginResponse,
     RedTeamRunRequest,
     RedTeamReport,
+    RetrievedContextChunk,
+    RetrievedContextResponse,
     SecurityStats,
     TokenData,
 )
@@ -68,6 +73,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 DB_PATH = Path(__file__).resolve().parents[1] / "db" / "rag_access.db"
 EVAL_RESULTS_DIR = Path(__file__).resolve().parents[1] / "eval" / "results"
+_CONTEXT_CACHE_TTL_SECONDS = 30 * 60
+_CONTEXT_CACHE_MAX_ENTRIES = 100
+_ADMIN_CONTEXT_CACHE: OrderedDict[
+    str, tuple[str, float, List[RetrievedContextChunk]]
+] = OrderedDict()
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -235,7 +245,48 @@ async def chat(
         session_id=request.session_id,
         user_department=current_user.department,
     )
+    if current_user.role == "Administrator" and response._retrieved_context:
+        context_id = secrets.token_urlsafe(32)
+        _purge_expired_contexts()
+        _ADMIN_CONTEXT_CACHE[context_id] = (
+            current_user.username,
+            time.monotonic() + _CONTEXT_CACHE_TTL_SECONDS,
+            response._retrieved_context,
+        )
+        while len(_ADMIN_CONTEXT_CACHE) > _CONTEXT_CACHE_MAX_ENTRIES:
+            _ADMIN_CONTEXT_CACHE.popitem(last=False)
+        response.context_id = context_id
     return response
+
+
+def _purge_expired_contexts() -> None:
+    now = time.monotonic()
+    expired_ids = [
+        context_id
+        for context_id, (_, expires_at, _) in _ADMIN_CONTEXT_CACHE.items()
+        if expires_at <= now
+    ]
+    for context_id in expired_ids:
+        _ADMIN_CONTEXT_CACHE.pop(context_id, None)
+
+
+@app.get(
+    "/admin/chat/{context_id}/context",
+    response_model=RetrievedContextResponse,
+    tags=["admin"],
+)
+async def get_retrieved_context(
+    context_id: str,
+    current_user: TokenData = Depends(require_role("Administrator")),
+) -> RetrievedContextResponse:
+    """Return a short-lived context only to its authenticated admin owner."""
+    _purge_expired_contexts()
+    entry = _ADMIN_CONTEXT_CACHE.get(context_id)
+    if not entry or entry[0] != current_user.username:
+        raise HTTPException(status_code=404, detail="Retrieved context is unavailable")
+    _, _, chunks = entry
+    _ADMIN_CONTEXT_CACHE.move_to_end(context_id)
+    return RetrievedContextResponse(context_id=context_id, chunks=chunks)
 
 
 # ── Security stats ────────────────────────────────────────────────────────────
