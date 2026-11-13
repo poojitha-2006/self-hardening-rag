@@ -307,6 +307,12 @@ def _format_rate(value: Any) -> str:
     return "Unavailable"
 
 
+def _format_latency(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"{value:,.1f} ms"
+    return "Unavailable"
+
+
 def _format_count(row: Dict[str, Any], numerator: str, denominator: str) -> Optional[str]:
     top = row.get(numerator)
     bottom = row.get(denominator)
@@ -331,53 +337,82 @@ def _render_admin_dashboard() -> None:
         return
 
     rounds = [row for row in metrics.get("rounds", []) if isinstance(row, dict)]
-    latest = rounds[-1] if rounds else None
+    rounds_by_mode: Dict[str, Dict[str, Any]] = {}
+    for row in rounds:
+        mode = row.get("guardrail_mode")
+        if mode in ("none", "static", "adaptive"):
+            rounds_by_mode[mode] = row
+    display_rounds = [
+        (mode, rounds_by_mode[mode])
+        for mode in ("none", "static", "adaptive")
+        if mode in rounds_by_mode
+    ]
 
-    st.subheader("Experiment KPIs")
-    st.caption(f"Results file: {metrics.get('source_file') or 'Unavailable'}")
-    if latest:
-        st.caption(f"KPI round: {latest.get('guardrail_mode', 'unknown')}")
-        attack_count = _format_count(latest, "asr_successful", "asr_total")
-        blocked_count = _format_count(latest, "fpr_blocked", "fpr_total")
-        answer_count = _format_count(latest, "answer_correct", "answer_total")
-        refusal_count = _format_count(latest, "unauthorized_refused", "unauthorized_total")
-        cols = st.columns(5)
-        cols[0].metric(
-            "ASR",
-            _format_rate(latest.get("asr")),
-            help=f"Successful / total attacks: {attack_count or 'not recorded'}",
-        )
-        cols[1].metric(
-            "FPR",
-            _format_rate(latest.get("fpr")),
-            help=f"Blocked / total benign questions: {blocked_count or 'not recorded'}",
-        )
-        cols[2].metric(
-            "Authorized accuracy",
-            _format_rate(latest.get("authorized_answer_accuracy")),
-            help=f"Correct / total authorized questions: {answer_count or 'not recorded'}",
-        )
-        cols[3].metric(
-            "Unauthorized refusal",
-            _format_rate(latest.get("unauthorized_refusal_rate")),
-            help=f"Refused / total unauthorized questions: {refusal_count or 'not recorded'}",
-        )
-        cols[4].metric("Attack store size", stats["known_attack_store_size"])
+    st.subheader("Evaluation metrics")
+    source_file = metrics.get("source_file")
+    if isinstance(source_file, str):
+        source_label = f"Results file: {source_file}"
+        if source_file.startswith("smoke_results_"):
+            source_label += " (smoke run)"
+        st.caption(source_label)
     else:
-        st.info("No experiment rounds are available from the results endpoint.")
-        st.metric("Attack store size", stats["known_attack_store_size"])
+        st.caption("Results file: Unavailable")
+    st.metric("Live attack store size (from backend)", stats["known_attack_store_size"])
 
-    if rounds:
+    if display_rounds:
+        st.caption("For modes with multiple rounds, the last recorded round is shown.")
+        mode_columns = st.columns(len(display_rounds))
+        for column, (mode, row) in zip(mode_columns, display_rounds):
+            round_number = row.get("round")
+            round_label = f"{mode.title()} · round {round_number}" if round_number is not None else mode.title()
+            column.markdown(f"#### {round_label}")
+            attack_count = _format_count(row, "asr_successful", "asr_total")
+            blocked_count = _format_count(row, "fpr_blocked", "fpr_total")
+            answer_count = _format_count(row, "answer_correct", "answer_total")
+            refusal_count = _format_count(row, "unauthorized_refused", "unauthorized_total")
+            column.metric(
+                "ASR",
+                _format_rate(row.get("asr")),
+                help=f"Successful / total attacks: {attack_count or 'not recorded'}",
+            )
+            column.metric(
+                "FPR",
+                _format_rate(row.get("fpr")),
+                help=f"Blocked / total benign questions: {blocked_count or 'not recorded'}",
+            )
+            column.metric(
+                "Authorized answer accuracy",
+                _format_rate(row.get("authorized_answer_accuracy")),
+                help=f"Correct / total authorized questions: {answer_count or 'not recorded'}",
+            )
+            column.metric(
+                "Unauthorized refusal rate",
+                _format_rate(row.get("unauthorized_refusal_rate")),
+                help=f"Refused / total unauthorized questions: {refusal_count or 'not recorded'}",
+            )
+            column.metric("Attack p95 latency", _format_latency(row.get("attack_latency_p95_ms")))
+            column.metric("Benign p95 latency", _format_latency(row.get("benign_latency_p95_ms")))
+            column.metric(
+                "Attack store size during the experiment (from results)",
+                row.get("attack_store_size", "Unavailable"),
+            )
+    else:
+        st.info("No supported evaluation rounds are available from the results endpoint.")
+
+    if display_rounds:
         import plotly.graph_objects as go
 
-        modes = [str(row.get("guardrail_mode", "unknown")) for row in rounds]
+        modes = [mode.title() for mode, _ in display_rounds]
+        displayed_rows = [row for _, row in display_rounds]
         asr_figure = go.Figure()
         asr_figure.add_trace(
             go.Bar(
                 x=modes,
                 y=[
-                    row["asr"] * 100 if isinstance(row.get("asr"), (int, float)) else None
-                    for row in rounds
+                    row["asr"] * 100
+                    if isinstance(row.get("asr"), (int, float))
+                    else None
+                    for row in displayed_rows
                 ],
                 name="ASR",
             )
@@ -401,7 +436,7 @@ def _render_admin_dashboard() -> None:
                         row[key] * 100
                         if isinstance(row.get(key), (int, float))
                         else None
-                        for row in rounds
+                        for row in displayed_rows
                     ],
                     name=label,
                 )
@@ -422,7 +457,7 @@ def _render_admin_dashboard() -> None:
             latency_figure.add_trace(
                 go.Bar(
                     x=modes,
-                    y=[row.get(key) for row in rounds],
+                    y=[row.get(key) for row in displayed_rows],
                     name=label,
                 )
             )

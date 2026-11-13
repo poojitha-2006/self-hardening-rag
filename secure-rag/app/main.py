@@ -28,7 +28,7 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -405,6 +405,26 @@ def _read_result_files() -> list[dict[str, Any]]:
     return results
 
 
+def _select_metrics_file(results_dir: Path) -> Optional[Path]:
+    for prefix in ("experiment_results_", "smoke_results_"):
+        timestamped_files = []
+        for path in results_dir.glob(f"{prefix}*.json"):
+            try:
+                timestamp = datetime.strptime(
+                    path.stem.removeprefix(prefix),
+                    "%Y%m%d_%H%M%S",
+                )
+            except ValueError:
+                continue
+            timestamped_files.append((timestamp, path))
+        if timestamped_files:
+            return max(
+                timestamped_files,
+                key=lambda item: (item[0], item[1].name),
+            )[1]
+    return None
+
+
 @app.get("/admin/results", tags=["admin"])
 async def get_results(
     current_user: TokenData = Depends(require_role("Administrator")),
@@ -417,13 +437,28 @@ async def get_results(
 async def get_evaluation_metrics(
     current_user: TokenData = Depends(require_role("Administrator")),
 ) -> Dict[str, Any]:
-    """Return metric rounds from the newest existing evaluation result file."""
-    for result in _read_result_files():
-        data = result["data"]
-        rounds = data.get("rounds") if isinstance(data, dict) else data
-        if isinstance(rounds, list):
-            return {"source_file": result["filename"], "rounds": rounds}
-    return {"source_file": None, "rounds": []}
+    """Return metric rounds from the newest experiment, or smoke, result file."""
+    path = _select_metrics_file(EVAL_RESULTS_DIR)
+    if path is None:
+        return {"source_file": None, "rounds": []}
+    try:
+        with path.open(encoding="utf-8") as result_file:
+            data = json.load(result_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.exception("Could not read evaluation result file: %s", path.name)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Evaluation result data is unavailable: {path.name}",
+        ) from exc
+
+    rounds = data.get("rounds") if isinstance(data, dict) else data
+    if not isinstance(rounds, list):
+        logger.error("Evaluation result file has no rounds list: %s", path.name)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Evaluation result data is unavailable: {path.name}",
+        )
+    return {"source_file": path.name, "rounds": rounds}
 
 
 # ── App init ──────────────────────────────────────────────────────────────────
