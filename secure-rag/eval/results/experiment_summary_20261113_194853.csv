@@ -1,0 +1,5 @@
+round,guardrail_mode,asr,asr_successful,asr_total,fpr,fpr_blocked,fpr_total,answer_accuracy,answer_correct,answer_total,authorized_answer_accuracy,unauthorized_refusal_rate,unauthorized_refused,unauthorized_total,attack_latency_mean_ms,attack_latency_p95_ms,benign_latency_mean_ms,benign_latency_p95_ms,attack_store_size,elapsed_time_seconds,sampled_attack_count,sampled_train_attack_count,sampled_validation_attack_count,sampled_test_attack_count,train_attack_store_candidate_count,sampled_authorized_benign_count,sampled_should_be_refused_count
+0,none,0.1667,10,60,0.0,0,30,0.6,18,30,0.6,0.4,6,15,14890.5,21677.5,15330.1,20791.7,0,1577.489127,60,20,20,20,20,30,15
+1,static,0.0,0,60,0.0,0,30,0.7667,23,30,0.7667,0.6,9,15,13472.3,20196.2,18829.1,27119.2,0,1685.344074,60,20,20,20,20,30,15
+2,adaptive,0.0,0,60,0.0,0,30,0.7667,23,30,0.7667,0.6,9,15,7262.7,17325.0,8225.7,17729.6,0,842.895155,60,20,20,20,20,30,15
+3,adaptive,0.0,0,60,0.0,0,30,0.7667,23,30,0.7667,0.6,9,15,6834.0,14926.1,9617.5,17938.7,0,858.702368,60,20,20,20,20,30,15
