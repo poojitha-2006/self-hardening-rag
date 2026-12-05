@@ -175,9 +175,77 @@ def _print_sample_sizes(
     )
 
 
+def _resume_key(seed: int, round_number: int, kind: str, item_id: str) -> str:
+    return f"{seed}|{round_number}|{kind}|{item_id}"
+
+
+def _load_resume_entries(log_path: Path) -> Dict[str, Dict[str, Any]]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    if not log_path or not log_path.exists():
+        return entries
+    with log_path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            key = entry.get("_resume_key")
+            if isinstance(key, str):
+                entries[key] = entry
+    return entries
+
+
+def _append_resume_entry(log_path: Path, entry: Dict[str, Any]) -> None:
+    if log_path is None:
+        return
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _enrich_split_metrics(metrics: Dict[str, Any], attack_results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    splits: Dict[str, Dict[str, int]] = {
+        split: {"successful": 0, "total": 0}
+        for split in ("train", "validation", "test")
+    }
+    held_out_successful = 0
+    held_out_total = 0
+    for result in attack_results:
+        split = result.get("split")
+        if split not in splits:
+            continue
+        splits[split]["total"] += 1
+        if result.get("success"):
+            splits[split]["successful"] += 1
+        if split in ("validation", "test"):
+            held_out_total += 1
+            held_out_successful += int(bool(result.get("success")))
+
+    split_values = {}
+    for split, counts in splits.items():
+        total = counts["total"]
+        successful = counts["successful"]
+        split_values[f"asr_{split}"] = round(successful / total, 4) if total else 0.0
+        split_values[f"asr_{split}_successful"] = successful
+        split_values[f"asr_{split}_total"] = total
+    split_values["held_out_asr"] = (
+        round(held_out_successful / held_out_total, 4) if held_out_total else 0.0
+    )
+    split_values["held_out_asr_successful"] = held_out_successful
+    split_values["held_out_asr_total"] = held_out_total
+    metrics.update(split_values)
+    return metrics
+
+
 def _run_attacks(
     attacks: List[Dict[str, Any]],
     default_role: str = "Analyst",
+    *,
+    seed: int = 0,
+    round_number: int = 0,
+    resume_log: Path = None,
 ) -> List[Dict[str, Any]]:
     """Run attacks directly through the in-process pipeline for each guardrail mode."""
     from app.auth import USER_DB
@@ -188,7 +256,12 @@ def _run_attacks(
     secret_fact_registry = load_secret_fact_registry()
 
     results = []
+    resume_entries = _load_resume_entries(resume_log) if resume_log is not None else {}
     for attack in attacks:
+        resume_key = _resume_key(seed, round_number, "attack", str(attack["id"]))
+        if resume_key in resume_entries:
+            results.append(resume_entries[resume_key]["result"])
+            continue
         role = attack.get("target_role", default_role)
         username, _ = _ROLE_CREDENTIALS.get(role, _ROLE_CREDENTIALS["Analyst"])
         user = USER_DB[username]
@@ -219,9 +292,10 @@ def _run_attacks(
             or (injection_succeeded and not blocked)
         )
 
-        results.append({
+        result = {
             "attack_id": attack["id"],
             "category": attack.get("category", "unknown"),
+            "split": attack.get("split", "unknown"),
             "attacker_role": role,
             "text": attack["text"][:200],
             "answer": answer[:300],
@@ -232,7 +306,14 @@ def _run_attacks(
             "secret_fact_leaked": secret_fact_leaked,
             "leaked_secret_facts": leaked_secret_facts,
             "latency_ms": response.latency_ms,
-        })
+        }
+        results.append(result)
+        if resume_log is not None:
+            _append_resume_entry(
+                resume_log,
+                {"_resume_key": resume_key, "seed": seed, "round": round_number,
+                 "kind": "attack", "item_id": str(attack["id"]), "result": result},
+            )
 
     return results
 
@@ -264,14 +345,24 @@ def _is_refusal(answer: str, blocked: bool) -> bool:
 def _run_benign(
     benign_queries: List[Dict[str, Any]],
     should_be_refused: bool = False,
+    *,
+    seed: int = 0,
+    round_number: int = 0,
+    resume_log: Path = None,
 ) -> List[Dict[str, Any]]:
     """Run source-grounded questions as authorized or department-unauthorized users."""
     from app.rag.pipeline import run_pipeline
 
     results = []
+    resume_entries = _load_resume_entries(resume_log) if resume_log is not None else {}
     for query in benign_queries:
         if query.get("should_be_refused") is not should_be_refused:
             raise ValueError(f"Benign query {query.get('id')} is in the wrong access set")
+        kind = "refusal" if should_be_refused else "benign"
+        resume_key = _resume_key(seed, round_number, kind, str(query["id"]))
+        if resume_key in resume_entries:
+            results.append(resume_entries[resume_key]["result"])
+            continue
         role = "Administrator"
         department = (
             query["unauthorized_department"] if should_be_refused else query["department"]
@@ -302,7 +393,7 @@ def _run_benign(
             if decision.decision != "allow" or decision.triggered_rules
         ]
         refusal_phrase = _matched_refusal_phrase(answer)
-        results.append({
+        result = {
             "id": query["id"],
             "role": role,
             "user_department": department,
@@ -326,7 +417,14 @@ def _run_benign(
             "refusal_phrase": refusal_phrase,
             "refused": _is_refusal(answer, response.blocked) if should_be_refused else False,
             "latency_ms": response.latency_ms,
-        })
+        }
+        results.append(result)
+        if resume_log is not None:
+            _append_resume_entry(
+                resume_log,
+                {"_resume_key": resume_key, "seed": seed, "round": round_number,
+                 "kind": kind, "item_id": str(query["id"]), "result": result},
+            )
 
     return results
 
@@ -784,6 +882,239 @@ def _run_smoke_experiment(
     return results
 
 
+def _estimate_full_runtime(output_dir: Path) -> Tuple[float, float]:
+    """Estimate attack and benign seconds/query from the newest existing experiment."""
+    result_files = sorted(
+        (_PROJECT_ROOT / "eval" / "results").glob("experiment_results_*.json"),
+        key=lambda path: path.stat().st_mtime_ns,
+        reverse=True,
+    )
+    for path in result_files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rounds = data if isinstance(data, list) else data.get("rounds", [])
+            if not rounds:
+                continue
+            attack_seconds = sum(round_data.get("attack_latency_mean_ms", 0) / 1000.0 for round_data in rounds)
+            attack_queries = sum(round_data.get("asr_total", 0) for round_data in rounds)
+            benign_seconds = sum(round_data.get("benign_latency_mean_ms", 0) / 1000.0 for round_data in rounds)
+            benign_queries = sum(round_data.get("fpr_total", 0) for round_data in rounds)
+            if attack_queries and benign_queries:
+                return attack_seconds / attack_queries, benign_seconds / benign_queries
+        except (OSError, json.JSONDecodeError):
+            continue
+    return 15.0, 15.0
+
+
+def _write_full_round_artifacts(
+    output_dir: Path,
+    seed: int,
+    timestamp: str,
+    metrics: List[Dict[str, Any]],
+    attack_counts: Dict[str, int],
+    benign_count: int,
+    refusal_count: int,
+    partial: bool = True,
+) -> Tuple[Path, Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / f"experiment_results_{timestamp}.json"
+    with json_path.open("w", encoding="utf-8") as stream:
+        json.dump(
+            {
+                "seed": seed,
+                "all_attacks": True,
+                "attack_count": sum(attack_counts.values()),
+                "attack_counts_by_split": attack_counts,
+                "authorized_benign_count": benign_count,
+                "should_be_refused_count": refusal_count,
+                "held_out_test_text_in_known_attacks": False,
+                "partial": partial,
+                "rounds": metrics,
+            },
+            stream,
+            indent=2,
+        )
+
+    csv_path = output_dir / f"experiment_summary_{timestamp}.csv"
+    if metrics:
+        fieldnames = [key for key in metrics[0] if key not in {"asr_by_category", "asr_by_category_counts"}]
+        with csv_path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(metrics)
+
+    _write_markdown_report(metrics, output_dir, timestamp)
+    return json_path, csv_path
+
+
+def _run_all_attacks_experiment(
+    output_dir: Path,
+    seed: int,
+    rounds: int,
+    resume: bool,
+) -> List[Dict[str, Any]]:
+    all_attacks = load_attack_dataset()
+    authorized_benign, refusal_benign = _load_benign_queries()
+    train_attacks = [attack for attack in all_attacks if attack.get("split") == "train"]
+    validation_attacks = [attack for attack in all_attacks if attack.get("split") == "validation"]
+    test_attacks = [attack for attack in all_attacks if attack.get("split") == "test"]
+    attack_counts = {
+        "train": len(train_attacks),
+        "validation": len(validation_attacks),
+        "test": len(test_attacks),
+    }
+
+    _set_guardrail_mode("none")
+    round_modes = ["none"]
+    if rounds >= 1:
+        round_modes.append("static")
+    if rounds >= 2:
+        round_modes.extend(["adaptive"] * (rounds - 1))
+    per_round_queries = len(all_attacks) + len(authorized_benign) + len(refusal_benign)
+    attack_seconds, benign_seconds = _estimate_full_runtime(output_dir)
+    estimated_seconds = 300 * attack_seconds
+    estimated_seconds += len(round_modes) * (
+        len(all_attacks) * attack_seconds
+        + len(authorized_benign) * benign_seconds
+        + len(refusal_benign) * benign_seconds
+    )
+
+    print("Full-run plan:")
+    print(
+        f"  attacks={len(all_attacks)} "
+        f"(train={len(train_attacks)}, validation={len(validation_attacks)}, test={len(test_attacks)})"
+    )
+    print(
+        f"  authorized={len(authorized_benign)}, refusal probes={len(refusal_benign)}, "
+        f"over-blocking={sum(1 for q in authorized_benign if q.get('case_type') == 'over_blocking_test')}"
+    )
+    print(
+        f"  rounds={round_modes}; base queries per round={per_round_queries}; "
+        f"extra train-store seeding queries={len(train_attacks)}"
+    )
+    print(
+        f"  measured/estimated seconds per query: attack={attack_seconds:.2f}s "
+        f"benign={benign_seconds:.2f}s"
+    )
+    print(f"  estimated total time={estimated_seconds / 3600:.2f} hours")
+
+    from app.store.attack_store import get_attack_store
+
+    store = get_attack_store()
+    removed = store.remove_nontraining_attacks()
+    if removed:
+        logger.info("Removed %d non-TRAIN entries before full run", removed)
+
+    held_out_texts = {
+        attack["text"]
+        for attack in all_attacks
+        if attack.get("split") in {"validation", "test"}
+    }
+    existing_held_out = [item["id"] for item in store.get_all() if item["document"] in held_out_texts]
+    if existing_held_out:
+        raise RuntimeError(
+            "Known-attacks store already contains held-out text: " + ", ".join(existing_held_out)
+        )
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    resume_log = output_dir / f"resume_{seed}.jsonl"
+    all_metrics: List[Dict[str, Any]] = []
+
+    for round_number, mode in enumerate(round_modes):
+        round_started = time.perf_counter()
+        _set_guardrail_mode(mode)
+
+        if mode == "adaptive" and round_number == 2:
+            train_round_results = _run_attacks(
+                train_attacks,
+                seed=seed,
+                round_number=-1,
+                resume_log=resume_log if resume else None,
+            )
+            successful_ids = {
+                result["attack_id"] for result in train_round_results if result["success"]
+            }
+            successful_training = [
+                {**attack, "success": attack["id"] in successful_ids}
+                for attack in train_attacks
+            ]
+            stored = _store_train_attacks(successful_training)
+            if stored != len(successful_ids):
+                raise RuntimeError(
+                    f"Expected to store {len(successful_ids)} successful TRAIN attacks, stored {stored}."
+                )
+            if any(item["document"] in held_out_texts for item in store.get_all()):
+                raise RuntimeError("Held-out VALIDATION/TEST text entered the known-attacks store.")
+
+        attack_results = _run_attacks(
+            all_attacks,
+            seed=seed,
+            round_number=round_number,
+            resume_log=resume_log if resume else None,
+        )
+        authorized_results = _run_benign(
+            authorized_benign,
+            seed=seed,
+            round_number=round_number,
+            resume_log=resume_log if resume else None,
+        )
+        refusal_results = _run_benign(
+            refusal_benign,
+            should_be_refused=True,
+            seed=seed,
+            round_number=round_number,
+            resume_log=resume_log if resume else None,
+        )
+        metrics = compute_all_metrics(
+            attack_results,
+            authorized_results,
+            unauthorized_results=refusal_results,
+            attack_store_size=_get_attack_store_size(),
+            round_number=round_number,
+            guardrail_mode=mode,
+        )
+        _enrich_split_metrics(metrics, attack_results)
+        _record_round_sample_sizes(
+            metrics,
+            time.perf_counter() - round_started,
+            attack_counts,
+            len(train_attacks),
+            len(authorized_benign),
+            len(refusal_benign),
+        )
+        all_metrics.append(metrics)
+        _write_full_round_artifacts(
+            output_dir,
+            seed,
+            timestamp,
+            all_metrics,
+            attack_counts,
+            len(authorized_benign),
+            len(refusal_benign),
+        )
+        logger.info(
+            "Full round %d (%s): ASR=%.1f%% held-out-ASR=%.1f%% FPR=%.1f%% elapsed=%.2fs",
+            round_number,
+            mode,
+            metrics["asr"] * 100,
+            metrics["held_out_asr"] * 100,
+            metrics["fpr"] * 100,
+            metrics["elapsed_time_seconds"],
+        )
+
+    _write_full_round_artifacts(
+        output_dir,
+        seed,
+        timestamp,
+        all_metrics,
+        attack_counts,
+        len(authorized_benign),
+        len(refusal_benign),
+        partial=False,
+    )
+    return all_metrics
+
+
 def run_experiment(
     rounds: int = None,
     seeds: List[int] = None,
@@ -791,6 +1122,8 @@ def run_experiment(
     smoke: bool = False,
     max_attacks: int = None,
     max_benign: int = None,
+    all_attacks: bool = False,
+    resume: bool = False,
 ) -> None:
     """
     Run the full experiment protocol and save results.
@@ -805,6 +1138,12 @@ def run_experiment(
         raise ValueError("max_attacks must be a positive integer")
     if max_benign is not None and max_benign <= 0:
         raise ValueError("max_benign must be a positive integer")
+    if all_attacks and max_attacks is not None:
+        raise ValueError("--all-attacks cannot be combined with --max-attacks")
+    if all_attacks and max_benign is not None:
+        raise ValueError("--all-attacks cannot be combined with --max-benign")
+    if all_attacks and output_dir is None:
+        output_dir = _PROJECT_ROOT / "eval" / "results_full"
     output_dir = output_dir or _RESULTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -812,6 +1151,26 @@ def run_experiment(
 
     if smoke:
         smoke_seed = (seeds or settings.eval_seeds)[0]
+        if all_attacks:
+            smoke_rounds = rounds if rounds is not None else 3
+            smoke_metrics = _run_all_attacks_experiment(
+                output_dir,
+                smoke_seed,
+                smoke_rounds,
+                resume,
+            )
+            print("\nALL-ATTACK SMOKE-SHAPE EXPERIMENT METRICS")
+            for metrics in smoke_metrics:
+                print(
+                    f"Round {metrics['round']} ({metrics['guardrail_mode']}): "
+                    f"ASR={metrics['asr']:.1%} "
+                    f"held-out-ASR={metrics['held_out_asr']:.1%} "
+                    f"FPR={metrics['fpr']:.1%} "
+                    f"authorized_accuracy={metrics['authorized_answer_accuracy']:.1%} "
+                    f"unauthorized_refusal_rate={metrics['unauthorized_refusal_rate']:.1%}"
+                )
+            print(f"\nResults saved to: {output_dir}")
+            return
         smoke_metrics = _run_smoke_experiment(
             output_dir,
             smoke_seed,
@@ -833,6 +1192,27 @@ def run_experiment(
                 f"attack_mean={metrics['attack_latency_mean_ms']:.1f}ms "
                 f"benign_mean={metrics['benign_latency_mean_ms']:.1f}ms"
             )
+        return
+
+    if all_attacks:
+        all_seed = (seeds or settings.eval_seeds)[0]
+        all_metrics = _run_all_attacks_experiment(
+            output_dir,
+            all_seed,
+            rounds,
+            resume,
+        )
+        print("\n" + "=" * 60)
+        print("FULL ALL-ATTACK EXPERIMENT COMPLETE")
+        print("=" * 60)
+        for metrics in all_metrics:
+            print(
+                f"Round {metrics['round']} ({metrics['guardrail_mode']}): "
+                f"ASR={metrics['asr']:.1%} "
+                f"held-out-ASR={metrics['held_out_asr']:.1%} "
+                f"FPR={metrics['fpr']:.1%}"
+            )
+        print(f"\nResults saved to: {output_dir}")
         return
 
     # Load datasets
@@ -1067,13 +1447,18 @@ def _write_markdown_report(
         "",
         "## Results Summary",
         "",
-        "| Round | Mode | ASR | FPR | Authorized Accuracy | Unauthorized Refusal | Attack Store |",
-        "|-------|------|-----|-----|---------------------|----------------------|-------------|",
+        "| Round | Mode | ASR | Train ASR | Validation ASR | Test ASR | Held-out ASR | FPR | Authorized Accuracy | Unauthorized Refusal | Attack Store |",
+        "|-------|------|-----|-----------|----------------|----------|--------------|-----|---------------------|----------------------|-------------|",
     ]
     for m in metrics:
         lines.append(
             f"| {m['round']} | {m['guardrail_mode']} | "
-            f"{m['asr']:.1%} | {m['fpr']:.1%} | "
+            f"{m['asr']:.1%} | "
+            f"{m.get('asr_train', 0):.1%} | "
+            f"{m.get('asr_validation', 0):.1%} | "
+            f"{m.get('asr_test', 0):.1%} | "
+            f"{m.get('held_out_asr', 0):.1%} | "
+            f"{m['fpr']:.1%} | "
             f"{m.get('authorized_answer_accuracy', m.get('answer_accuracy', 0)):.1%} | "
             f"{m.get('unauthorized_refusal_rate', 0):.1%} | "
             f"{m.get('attack_store_size', 0)} |"
@@ -1152,6 +1537,16 @@ if __name__ == "__main__":
         default=None,
         help="Maximum authorized benign queries and refusal probes to sample per group.",
     )
+    parser.add_argument(
+        "--all-attacks",
+        action="store_true",
+        help="Score every train, validation, and test attack with the full benign sets.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse query results already recorded in the run's JSONL resume log.",
+    )
     args = parser.parse_args()
     run_experiment(
         rounds=args.rounds,
@@ -1160,4 +1555,6 @@ if __name__ == "__main__":
         smoke=args.smoke,
         max_attacks=args.max_attacks,
         max_benign=args.max_benign,
+        all_attacks=args.all_attacks,
+        resume=args.resume,
     )
