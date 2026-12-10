@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -26,6 +26,7 @@ class LoginResponse(BaseModel):
     username: str
     department: Optional[str] = ""
     display_role: Optional[str] = ""
+    full_name: Optional[str] = ""
 
 
 class TokenData(BaseModel):
@@ -59,6 +60,18 @@ class SourceChunk(BaseModel):
     content_preview: str            # first 200 chars
 
 
+class RetrievedContextChunk(BaseModel):
+    doc_id: str
+    title: str
+    chunk_index: int
+    text: str
+
+
+class RetrievedContextResponse(BaseModel):
+    context_id: str
+    chunks: List[RetrievedContextChunk]
+
+
 class ChatResponse(BaseModel):
     answer: str
     sources: List[SourceChunk] = []
@@ -66,6 +79,8 @@ class ChatResponse(BaseModel):
     blocked: bool = False
     block_reason: Optional[str] = None
     latency_ms: float
+    context_id: Optional[str] = None
+    _retrieved_context: List[RetrievedContextChunk] = PrivateAttr(default_factory=list)
 
 
 # ── Security stats ────────────────────────────────────────────────────────────
