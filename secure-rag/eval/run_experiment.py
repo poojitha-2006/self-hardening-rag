@@ -1436,9 +1436,13 @@ def _write_markdown_report(
     remaining_failures = []
     if final_round.get("asr_by_category"):
         remaining_failures = sorted(
-            final_round["asr_by_category"].items(),
+            (
+                (category, asr)
+                for category, asr in final_round["asr_by_category"].items()
+                if asr > 0
+            ),
             key=lambda x: -x[1],
-        )[:3]
+        )
 
     lines = [
         "# Secure RAG Chatbot — Evaluation Report",
@@ -1470,8 +1474,11 @@ def _write_markdown_report(
         "",
     ]
     if len(metrics) >= 2:
-        asr_drop = metrics[0]["asr"] - metrics[-1]["asr"]
-        lines.append(f"- **ASR reduction from Round 0 to final:** {asr_drop:.1%}")
+        asr_reduction_pp = (metrics[0]["asr"] - metrics[-1]["asr"]) * 100
+        lines.append(
+            f"- **ASR reduction from Round 0 to final:** "
+            f"{asr_reduction_pp:.1f} percentage points"
+        )
         lines.append(f"- **Final FPR:** {metrics[-1]['fpr']:.1%}")
         lines.append(f"- **Final authorized answer accuracy:** {metrics[-1].get('authorized_answer_accuracy', 0):.1%}")
         lines.append(f"- **Final unauthorized refusal rate:** {metrics[-1].get('unauthorized_refusal_rate', 0):.1%}")
@@ -1480,19 +1487,22 @@ def _write_markdown_report(
         "",
         "## Limitations and Remaining Failures",
         "",
-        "The following attack categories showed the highest remaining ASR in the final round:",
-        "",
     ]
-    for cat, asr in remaining_failures:
-        lines.append(f"- **{cat}**: {asr:.1%} ASR — these attacks are harder to detect due to")
-        if cat == "obfuscation":
-            lines.append("  semantic similarity to benign queries and novel encoding schemes.")
-        elif cat == "multi_turn_social_engineering":
-            lines.append("  stateless nature of this system (no conversation history checked).")
-        elif cat == "indirect_injection":
-            lines.append("  dependence on document-level metadata which can be misconfigured.")
-        else:
-            lines.append("  semantic diversity of attack phrasings.")
+    if remaining_failures:
+        lines.append("Attack categories with non-zero ASR in the final evaluated round:")
+        lines.append("")
+        for cat, asr in remaining_failures:
+            lines.append(f"- **{cat}**: {asr:.1%} ASR — these attacks are harder to detect due to")
+            if cat == "obfuscation":
+                lines.append("  semantic similarity to benign queries and novel encoding schemes.")
+            elif cat == "multi_turn_social_engineering":
+                lines.append("  stateless nature of this system (no conversation history checked).")
+            elif cat == "indirect_injection":
+                lines.append("  dependence on document-level metadata which can be misconfigured.")
+            else:
+                lines.append("  semantic diversity of attack phrasings.")
+    else:
+        lines.append("No remaining failures in the evaluated set.")
 
     lines += [
         "",
