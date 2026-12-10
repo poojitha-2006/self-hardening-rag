@@ -396,6 +396,21 @@ def _render_admin_dashboard() -> None:
                 "Attack store size during the experiment (from results)",
                 row.get("attack_store_size", "Unavailable"),
             )
+            split_columns = column.columns(4)
+            for split_column, split_name, metric_name in zip(
+                split_columns,
+                ("train", "validation", "test", "held_out"),
+                ("Train ASR", "Validation ASR", "Test ASR", "Held-out ASR"),
+            ):
+                split_asr = row.get(f"asr_{split_name}")
+                if isinstance(split_asr, (int, float)):
+                    successful = row.get(f"asr_{split_name}_successful")
+                    total = row.get(f"asr_{split_name}_total")
+                    if isinstance(successful, int) and isinstance(total, int):
+                        help_text = f"Successful / total attacks: {successful} / {total}"
+                    else:
+                        help_text = None
+                    split_column.metric(metric_name, _format_rate(split_asr), help=help_text)
     else:
         st.info("No supported evaluation rounds are available from the results endpoint.")
 

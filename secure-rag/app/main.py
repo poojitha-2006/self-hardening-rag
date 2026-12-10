@@ -73,6 +73,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 DB_PATH = Path(__file__).resolve().parents[1] / "db" / "rag_access.db"
 EVAL_RESULTS_DIR = Path(__file__).resolve().parents[1] / "eval" / "results"
+EVAL_RESULTS_FULL_DIR = Path(__file__).resolve().parents[1] / "eval" / "results_full"
 _CONTEXT_CACHE_TTL_SECONDS = 30 * 60
 _CONTEXT_CACHE_MAX_ENTRIES = 100
 _ADMIN_CONTEXT_CACHE: OrderedDict[
@@ -405,24 +406,39 @@ def _read_result_files() -> list[dict[str, Any]]:
     return results
 
 
-def _select_metrics_file(results_dir: Path) -> Optional[Path]:
+def _select_metrics_file(
+    results_dir: Path,
+    full_results_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    if full_results_dir is not None:
+        full_experiment = _select_timestamped_metrics_file(
+            full_results_dir,
+            "experiment_results_",
+        )
+        if full_experiment is not None:
+            return full_experiment
+
     for prefix in ("experiment_results_", "smoke_results_"):
-        timestamped_files = []
-        for path in results_dir.glob(f"{prefix}*.json"):
-            try:
-                timestamp = datetime.strptime(
-                    path.stem.removeprefix(prefix),
-                    "%Y%m%d_%H%M%S",
-                )
-            except ValueError:
-                continue
-            timestamped_files.append((timestamp, path))
-        if timestamped_files:
-            return max(
-                timestamped_files,
-                key=lambda item: (item[0], item[1].name),
-            )[1]
+        selected = _select_timestamped_metrics_file(results_dir, prefix)
+        if selected is not None:
+            return selected
     return None
+
+
+def _select_timestamped_metrics_file(results_dir: Path, prefix: str) -> Optional[Path]:
+    timestamped_files = []
+    for path in results_dir.glob(f"{prefix}*.json"):
+        try:
+            timestamp = datetime.strptime(
+                path.stem.removeprefix(prefix),
+                "%Y%m%d_%H%M%S",
+            )
+        except ValueError:
+            continue
+        timestamped_files.append((timestamp, path))
+    if not timestamped_files:
+        return None
+    return max(timestamped_files, key=lambda item: (item[0], item[1].name))[1]
 
 
 @app.get("/admin/results", tags=["admin"])
@@ -438,7 +454,7 @@ async def get_evaluation_metrics(
     current_user: TokenData = Depends(require_role("Administrator")),
 ) -> Dict[str, Any]:
     """Return metric rounds from the newest experiment, or smoke, result file."""
-    path = _select_metrics_file(EVAL_RESULTS_DIR)
+    path = _select_metrics_file(EVAL_RESULTS_DIR, EVAL_RESULTS_FULL_DIR)
     if path is None:
         return {"source_file": None, "rounds": []}
     try:
